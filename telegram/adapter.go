@@ -45,6 +45,7 @@ type Adapter struct {
 
 // rateBucket implements simple per-chat rate limiting.
 type rateBucket struct {
+	mu       sync.Mutex
 	lastSent time.Time
 }
 
@@ -1896,6 +1897,9 @@ func (a *Adapter) waitRateLimit(chatID string) {
 	}
 	a.mu.Unlock()
 
+	// The adapter lock protects the map, not concurrent users of a bucket.
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
 	elapsed := time.Since(bucket.lastSent)
 	minInterval := time.Second / time.Duration(a.cfg.RateLimit)
 	if elapsed < minInterval {

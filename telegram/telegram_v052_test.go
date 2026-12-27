@@ -2,9 +2,13 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/yurika0211/luckyagent-gateway"
+	"net/http"
+	"sync"
 	"testing"
+	"time"
 )
 
 // TestHandlerChatSessionsPath 测试 chatSessionsPath (跳过，需要 agent)
@@ -228,14 +232,35 @@ func TestAdapterMessageID(t *testing.T) {
 
 // TestAdapterThrottledEdit 测试 throttledEdit
 func TestAdapterThrottledEdit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Token = "invalid-token"
-	adapter := NewAdapter(cfg)
-
-	ctx := context.Background()
-	stream, _ := adapter.SendStream(ctx, "123", "")
-	if stream != nil {
-		stream.(*telegramStreamSender).throttledEdit()
+	a, sent := newAdapterWithCapturedMessages(t)
+	stream, err := a.SendStream(context.Background(), "123", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, ok := stream.(*telegramStreamSender)
+	if !ok || s == nil {
+		t.Fatal("missing stream sender")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.cancelScheduledEditLocked()
+	s.thinking = ""
+	// Force both sides of the interval without waiting for wall time.
+	s.lastEdit = time.Now().Add(time.Hour)
+	s.content = "part"
+	if err = s.throttledEdit(); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || s.flushTimer == nil {
+		t.Fatalf("expected one placeholder and a deferred edit: %+v", *sent)
+	}
+	s.content = "latest"
+	s.lastEdit = time.Time{}
+	if err = s.throttledEdit(); err != nil {
+		t.Fatal(err)
+	}
+	if s.flushTimer != nil || len(*sent) != 2 || (*sent)[1].Method != "editMessageText" || (*sent)[1].Text != "latest" {
+		t.Fatalf("expected one coalesced edit: %+v", *sent)
 	}
 }
 
@@ -441,21 +466,50 @@ func TestAdapterSplitMessage(t *testing.T) {
 
 // TestAdapterConcurrentSend 测试并发发送
 func TestAdapterConcurrentSend(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Token = "invalid-token"
-	adapter := NewAdapter(cfg)
-
-	ctx := context.Background()
-	done := make(chan bool)
-
-	for i := 0; i < 10; i++ {
-		go func(idx int) {
-			adapter.Send(ctx, "123", "test-"+string(rune('0'+idx)))
-			done <- true
-		}(i)
+	var mu sync.Mutex
+	seen := map[string]int{}
+	bot, err := newMockBot(func(req *http.Request) map[string]any {
+		if containsMethod(req.URL.Path, "sendMessage") {
+			if err := req.ParseForm(); err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			seen[req.Form.Get("text")]++
+			mu.Unlock()
+		}
+		return defaultMockBotResponse(req)
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	cfg := DefaultConfig()
+	cfg.RateLimit = 1000
+	a := NewAdapter(cfg)
+	a.bot = bot
+	a.running = true
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errs := make(chan error, 10)
+	ready := make(chan struct{})
 	for i := 0; i < 10; i++ {
-		<-done
+		go func() { <-ready; errs <- a.Send(ctx, "123", fmt.Sprintf("message%d", i)) }()
+	}
+	close(ready)
+	for i := 0; i < 10; i++ {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < 10; i++ {
+		if seen[fmt.Sprintf("message%d", i)] != 1 {
+			t.Fatalf("unexpected sends: %v", seen)
+		}
 	}
 }
