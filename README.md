@@ -75,3 +75,7 @@ in this module. Standard `log/slog` uses the host's configured default logger.
 
 This project retains the original MIT license and attribution. Install the
 current extraction with `go get github.com/yurika0211/luckyagent-gateway@v0.2.2`.
+
+## Lifecycle concurrency
+
+Batch starts and stops use a snapshot of registered adapters. Registrations added during a batch participate in the next batch. A removed and re-registered adapter with the same name cannot be changed by an older batch. If a lifecycle operation is already in progress on the same name, the concurrent operation returns an error. Other names remain accessible while adapter callbacks run. IsRunning reports the running state observed from the adapters.

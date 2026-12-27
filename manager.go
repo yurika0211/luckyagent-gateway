@@ -22,7 +22,7 @@ type GatewayManager struct {
 	gateways map[string]Gateway
 	stats    map[string]*GatewayStats
 	handler  MessageHandler
-	running  atomic.Bool
+	busy     map[string]bool
 }
 
 // NewGatewayManager creates a new GatewayManager.
@@ -30,15 +30,15 @@ func NewGatewayManager() *GatewayManager {
 	return &GatewayManager{
 		gateways: make(map[string]Gateway),
 		stats:    make(map[string]*GatewayStats),
+		busy:     make(map[string]bool),
 	}
 }
 
 // Register adds a gateway adapter to the manager.
 func (gm *GatewayManager) Register(gw Gateway) error {
+	name := gw.Name()
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
-
-	name := gw.Name()
 	if _, exists := gm.gateways[name]; exists {
 		return fmt.Errorf("gateway %q already registered", name)
 	}
@@ -49,26 +49,49 @@ func (gm *GatewayManager) Register(gw Gateway) error {
 	return nil
 }
 
-// Unregister removes a gateway adapter from the manager.
-// It stops the gateway first if it is running.
-func (gm *GatewayManager) Unregister(name string) error {
+// A batch's counters identify the registration that was present when the
+// snapshot was taken. Reusing a name allocates new counters. A callback may
+// reenter the registry, so never wait for an operation on the same adapter.
+func (gm *GatewayManager) reserve(name string, expected *GatewayStats) (Gateway, error) {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
-
-	gw, exists := gm.gateways[name]
-	if !exists {
-		return fmt.Errorf("gateway %q not found", name)
+	gw, ok := gm.gateways[name]
+	if !ok {
+		return nil, fmt.Errorf("gateway %q not found", name)
 	}
+	if expected != nil && expected != gm.stats[name] {
+		return nil, fmt.Errorf("gateway %q registration changed", name)
+	}
+	if gm.busy[name] {
+		return nil, fmt.Errorf("gateway %q lifecycle change in progress", name)
+	}
+	gm.busy[name] = true
+	return gw, nil
+}
+func (gm *GatewayManager) release(name string, remove bool) {
+	gm.mu.Lock()
+	defer gm.mu.Unlock()
+	delete(gm.busy, name)
+	if remove {
+		delete(gm.gateways, name)
+		delete(gm.stats, name)
+	}
+}
 
+// Unregister removes a gateway only after a successful stop.
+func (gm *GatewayManager) Unregister(name string) error {
+	gw, err := gm.reserve(name, nil)
+	if err != nil {
+		return err
+	}
+	remove := false
+	defer func() { gm.release(name, remove) }()
 	if gw.IsRunning() {
 		if err := gw.Stop(); err != nil {
 			return fmt.Errorf("stop gateway %q: %w", name, err)
 		}
 	}
-
-	delete(gm.gateways, name)
-	delete(gm.stats, name)
-	gm.refreshRunningLocked()
+	remove = true
 	logger.Info("gateway unregistered", "name", name)
 	return nil
 }
@@ -142,102 +165,68 @@ func (gm *GatewayManager) RecordError(gwName string) {
 	logger.Warn("gateway error counter updated", "gateway", gwName)
 }
 
-// StartAll starts all registered gateways.
+// StartAll starts the registrations in the initial snapshot. Existing
+// adapters stay live when a later start fails.
 func (gm *GatewayManager) StartAll(ctx context.Context) error {
-	gm.mu.RLock()
-	defer gm.mu.RUnlock()
-
-	defer gm.refreshRunningLocked()
-	for name, gw := range gm.gateways {
-		logger.Info("gateway starting", "name", name)
-		if err := gw.Start(ctx); err != nil {
-			logger.Error("gateway start failed", "name", name, "error", err)
-			return fmt.Errorf("start gateway %q: %w", name, err)
+	for _, entry := range gm.snapshot() {
+		if err := gm.start(ctx, entry.name, entry.counters); err != nil {
+			return fmt.Errorf("start gateway %q: %w", entry.name, err)
 		}
-		logger.Info("gateway started", "name", name)
 	}
-
-	logger.Info("all gateways started", "count", len(gm.gateways))
 	return nil
 }
 
 // Start starts a specific gateway by name.
 func (gm *GatewayManager) Start(ctx context.Context, name string) error {
-	gm.mu.RLock()
-	gw, exists := gm.gateways[name]
-	gm.mu.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("gateway %q not found", name)
+	return gm.start(ctx, name, nil)
+}
+func (gm *GatewayManager) start(ctx context.Context, name string, expected *GatewayStats) error {
+	gw, err := gm.reserve(name, expected)
+	if err != nil {
+		return err
 	}
-
+	defer gm.release(name, false)
+	if expected != nil && gw.IsRunning() {
+		return nil
+	}
 	logger.Info("gateway starting", "name", name)
 	if err := gw.Start(ctx); err != nil {
 		logger.Error("gateway start failed", "name", name, "error", err)
-		return fmt.Errorf("start gateway %q: %w", name, err)
+		return err
 	}
-
-	gm.running.Store(true)
 	logger.Info("gateway started", "name", name)
 	return nil
 }
 
-// StopAll stops all running gateways.
+// StopAll attempts every registration even when an adapter fails.
 func (gm *GatewayManager) StopAll() error {
-	gm.mu.RLock()
-	defer gm.mu.RUnlock()
-
 	var firstErr error
-	for name, gw := range gm.gateways {
-		if gw.IsRunning() {
-			logger.Info("gateway stopping", "name", name)
-			if err := gw.Stop(); err != nil && firstErr == nil {
-				logger.Error("gateway stop failed", "name", name, "error", err)
-				firstErr = fmt.Errorf("stop gateway %q: %w", name, err)
-			} else if err == nil {
-				logger.Info("gateway stopped", "name", name)
-			}
+	for _, entry := range gm.snapshot() {
+		if err := gm.stop(entry.name, entry.counters); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("stop gateway %q: %w", entry.name, err)
 		}
 	}
-
-	gm.refreshRunningLocked()
-	logger.Info("all gateways stop completed")
 	return firstErr
 }
 
 // Stop stops a specific gateway by name.
-func (gm *GatewayManager) Stop(name string) error {
-	gm.mu.RLock()
-	gw, exists := gm.gateways[name]
-	gm.mu.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("gateway %q not found", name)
+func (gm *GatewayManager) Stop(name string) error { return gm.stop(name, nil) }
+func (gm *GatewayManager) stop(name string, expected *GatewayStats) error {
+	gw, err := gm.reserve(name, expected)
+	if err != nil {
+		return err
 	}
-
+	defer gm.release(name, false)
+	if expected != nil && !gw.IsRunning() {
+		return nil
+	}
 	logger.Info("gateway stopping", "name", name)
 	if err := gw.Stop(); err != nil {
 		logger.Error("gateway stop failed", "name", name, "error", err)
 		return err
 	}
-
-	gm.mu.RLock()
-	gm.refreshRunningLocked()
-	gm.mu.RUnlock()
 	logger.Info("gateway stopped", "name", name)
 	return nil
-}
-
-// refreshRunningLocked keeps the manager-level flag in sync with individual
-// adapters. Callers must hold at least gm.mu.RLock while inspecting gateways.
-func (gm *GatewayManager) refreshRunningLocked() {
-	for _, gw := range gm.gateways {
-		if gw.IsRunning() {
-			gm.running.Store(true)
-			return
-		}
-	}
-	gm.running.Store(false)
 }
 
 // Get returns a gateway by name.
@@ -295,7 +284,12 @@ func (gm *GatewayManager) AllStats() map[string]GatewayStats {
 
 // IsRunning returns whether the manager has started gateways.
 func (gm *GatewayManager) IsRunning() bool {
-	return gm.running.Load()
+	for _, entry := range gm.snapshot() {
+		if entry.gateway.IsRunning() {
+			return true
+		}
+	}
+	return false
 }
 
 // GatewayStatus represents the status of a single gateway.
@@ -305,22 +299,25 @@ type GatewayStatus struct {
 	Stats   GatewayStats `json:"stats"`
 }
 
+type gatewaySnapshot struct {
+	name     string
+	gateway  Gateway
+	counters *GatewayStats
+}
+
+func (gm *GatewayManager) snapshot() []gatewaySnapshot {
+	gm.mu.RLock()
+	defer gm.mu.RUnlock()
+	snapshots := make([]gatewaySnapshot, 0, len(gm.gateways))
+	for name, gw := range gm.gateways {
+		snapshots = append(snapshots, gatewaySnapshot{name, gw, gm.stats[name]})
+	}
+	return snapshots
+}
+
 // Status returns the status of all gateways.
 func (gm *GatewayManager) Status() []GatewayStatus {
-	gm.mu.RLock()
-	snapshots := make([]struct {
-		name     string
-		gateway  Gateway
-		counters *GatewayStats
-	}, 0, len(gm.gateways))
-	for name, gw := range gm.gateways {
-		snapshots = append(snapshots, struct {
-			name     string
-			gateway  Gateway
-			counters *GatewayStats
-		}{name: name, gateway: gw, counters: gm.stats[name]})
-	}
-	gm.mu.RUnlock()
+	snapshots := gm.snapshot()
 
 	// Do not call adapter methods while holding the manager lock. Besides
 	// reducing lock contention, this avoids the nested-RLock deadlock that the
