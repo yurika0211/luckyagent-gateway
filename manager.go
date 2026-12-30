@@ -147,6 +147,7 @@ func (gm *GatewayManager) StartAll(ctx context.Context) error {
 	gm.mu.RLock()
 	defer gm.mu.RUnlock()
 
+	defer gm.refreshRunningLocked()
 	for name, gw := range gm.gateways {
 		logger.Info("gateway starting", "name", name)
 		if err := gw.Start(ctx); err != nil {
@@ -156,7 +157,6 @@ func (gm *GatewayManager) StartAll(ctx context.Context) error {
 		logger.Info("gateway started", "name", name)
 	}
 
-	gm.running.Store(true)
 	logger.Info("all gateways started", "count", len(gm.gateways))
 	return nil
 }
@@ -200,7 +200,7 @@ func (gm *GatewayManager) StopAll() error {
 		}
 	}
 
-	gm.running.Store(false)
+	gm.refreshRunningLocked()
 	logger.Info("all gateways stop completed")
 	return firstErr
 }

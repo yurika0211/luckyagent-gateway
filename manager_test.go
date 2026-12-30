@@ -293,3 +293,24 @@ func TestHandleMessageRecordsReceived(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, int64(1), stats.MessagesReceived)
 }
+
+func TestBatchStatusReflectsPartialFailure(t *testing.T) {
+	ctx := context.Background()
+	gm := NewGatewayManager()
+	live := &mockGateway{name: "live", running: true}
+	broken := &mockGateway{name: "broken", startErr: context.Canceled}
+	require.NoError(t, gm.Register(live))
+	require.NoError(t, gm.Register(broken))
+	require.Error(t, gm.StartAll(ctx))
+	require.True(t, gm.IsRunning(), "previously running adapter is still active")
+	broken.startErr = nil
+	require.NoError(t, gm.StartAll(ctx))
+	live.stopErr = context.DeadlineExceeded
+	require.Error(t, gm.StopAll())
+	require.True(t, gm.IsRunning())
+	require.True(t, live.IsRunning())
+	require.False(t, broken.IsRunning())
+	live.stopErr = nil
+	require.NoError(t, gm.StopAll())
+	require.False(t, gm.IsRunning())
+}

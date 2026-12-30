@@ -154,6 +154,10 @@ type Adapter struct {
 	logMu           sync.Mutex
 	logFile         *os.File
 	lifecycleWG     sync.WaitGroup
+	stopMu          sync.Mutex
+	stopping        bool
+	heartbeatCancel context.CancelFunc
+	retry           reconnectState
 
 	accessToken string
 	tokenExpiry time.Time
@@ -216,64 +220,87 @@ func (a *Adapter) SetHandler(handler gateway.MessageHandler) {
 }
 
 func (a *Adapter) Start(ctx context.Context) error {
-	if err := a.initializeLogger(); err != nil {
-		return err
-	}
-	if strings.TrimSpace(a.cfg.AppID) == "" || strings.TrimSpace(a.cfg.AppSecret) == "" {
-		return a.startError(fmt.Errorf("qqofficial: app_id and app_secret are required"))
-	}
-	if a.networkInitErr != nil {
-		return a.startError(a.networkInitErr)
-	}
+	// Reserve the lifecycle before any blocking work. Stop joins this slot,
+	// including when a connection is still waiting for its first Hello.
 	a.mu.Lock()
+	if a.stopping || ctx.Err() != nil {
+		a.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
 	if a.running {
 		a.mu.Unlock()
 		return nil
 	}
-	a.mu.Unlock()
-
 	startCtx, cancel := context.WithCancel(ctx)
-	a.mu.Lock()
 	a.cancel = cancel
 	a.running = true
+	a.lifecycleWG.Add(1)
+	a.retry = reconnectState{}
+	select {
+	case <-a.reconnectSignal:
+	default:
+	}
 	a.mu.Unlock()
 
-	if _, err := a.ensureAccessToken(startCtx); err != nil {
+	finish := func() {
 		cancel()
+		a.closeCurrentConn()
 		a.mu.Lock()
 		a.running = false
+		a.cancel = nil
 		a.mu.Unlock()
-		return a.startError(err)
+		a.lifecycleWG.Done()
 	}
-	if err := a.connectGateway(startCtx); err != nil {
-		cancel()
-		a.mu.Lock()
-		a.running = false
-		a.mu.Unlock()
-		return a.startError(err)
+	fail := func(err error) error {
+		if startCtx.Err() == nil {
+			a.logf("start failed stage=%s sandbox=%t", a.startStage(), a.cfg.Sandbox)
+		}
+		finish()
+		return err
 	}
-
-	a.logf("connected gateway=%s sandbox=%t proxy=%s", a.cfg.normalizedGatewayURL(), a.cfg.Sandbox, a.proxyDescription())
-	a.lifecycleWG.Add(1)
-	go func() { defer a.lifecycleWG.Done(); a.superviseGateway(startCtx) }()
+	if err := a.initializeLogger(); err != nil {
+		return fail(err)
+	}
+	if strings.TrimSpace(a.cfg.AppID) == "" || strings.TrimSpace(a.cfg.AppSecret) == "" {
+		return fail(fmt.Errorf("qqofficial: app_id and app_secret are required"))
+	}
+	if a.networkInitErr != nil {
+		return fail(a.networkInitErr)
+	}
+	if err := a.connectGateway(startCtx, false); err != nil {
+		return fail(err)
+	}
+	a.logf("connected sandbox=%t", a.cfg.Sandbox)
+	go func() { defer finish(); a.superviseGateway(startCtx) }()
 	return nil
 }
 
 func (a *Adapter) Stop() error {
+	a.stopMu.Lock()
+	defer a.stopMu.Unlock()
 	a.mu.Lock()
+	wasRunning := a.running
+	a.stopping = true
 	a.running = false
-	cancel := a.cancel
-	a.cancel = nil
-	if cancel != nil {
-		cancel()
-	}
-	if a.conn != nil {
-		_ = a.conn.Close()
-		a.conn = nil
+	if a.cancel != nil {
+		a.cancel()
 	}
 	a.mu.Unlock()
+	a.closeCurrentConn()
 	a.lifecycleWG.Wait()
+	a.mu.RLock()
+	summary := a.retry
+	a.mu.RUnlock()
+	if wasRunning && summary.consecutive != 0 {
+		a.logReconnect(summary, "stopped", "shutdown", 0)
+	}
 	a.closeLogger()
+	a.mu.Lock()
+	a.stopping = false
+	a.mu.Unlock()
 	return nil
 }
 
@@ -431,7 +458,16 @@ func (a *Adapter) ensureAccessToken(ctx context.Context) (string, error) {
 	return tokenResp.AccessToken, nil
 }
 
-func (a *Adapter) connectGateway(ctx context.Context) error {
+func (a *Adapter) connectGateway(ctx context.Context, retry bool) (result error) {
+	stage := "authorization"
+	defer func() {
+		if result != nil && ctx.Err() == nil {
+			a.recordConnectFailure(stage)
+		}
+	}()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	token, err := a.ensureAccessToken(ctx)
 	if err != nil {
 		return err
@@ -440,14 +476,35 @@ func (a *Adapter) connectGateway(ctx context.Context) error {
 	if dialer == nil {
 		dialer = websocket.DefaultDialer
 	}
-	conn, _, err := dialer.DialContext(ctx, a.cfg.normalizedGatewayURL(), http.Header{
+	a.mu.Lock()
+	if ctx.Err() != nil {
+		a.mu.Unlock()
+		return ctx.Err()
+	}
+	stage = "dial"
+	a.retry.dials++
+	if retry {
+		a.retry.retries++
+	}
+	a.mu.Unlock()
+	conn, resp, err := dialer.DialContext(ctx, a.cfg.normalizedGatewayURL(), http.Header{
 		"Authorization": []string{"QQBot " + token},
 		"X-Union-Appid": []string{a.cfg.AppID},
 	})
 	if err != nil {
+		if resp != nil {
+			stage = "handshake"
+		}
 		return fmt.Errorf("qqofficial: connect websocket: %w", err)
 	}
 
+	stage = "handshake"
+	// The websocket is not published until Identify succeeds. Close it on
+	// cancellation even if the peer never sends Hello.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	var hello gatewayFrame
 	if err := conn.ReadJSON(&hello); err != nil {
 		_ = conn.Close()
@@ -484,17 +541,26 @@ func (a *Adapter) connectGateway(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
-	if !a.running || a.cancel == nil {
+	if ctx.Err() != nil || !a.running || a.cancel == nil {
 		a.mu.Unlock()
 		_ = conn.Close()
 		return context.Canceled
 	}
+	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Time{})
+	heartbeatCtx, cancel := context.WithCancel(ctx)
+	a.heartbeatCancel = cancel
+	select {
+	case <-a.reconnectSignal:
+	default:
+	}
 	a.conn = conn
+	a.retry.handshakes++
 	a.lifecycleWG.Add(1)
 	a.mu.Unlock()
 	go func() {
 		defer a.lifecycleWG.Done()
-		a.heartbeatLoop(ctx, conn, time.Duration(payload.HeartbeatInterval)*time.Millisecond)
+		a.heartbeatLoop(heartbeatCtx, conn, time.Duration(payload.HeartbeatInterval)*time.Millisecond)
 	}()
 	return nil
 }
@@ -505,48 +571,24 @@ func (a *Adapter) heartbeatLoop(ctx context.Context, conn *websocket.Conn, inter
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	stable := time.NewTimer(stableConnection)
+	defer stable.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			_ = conn.Close()
 			return
+		case <-stable.C:
+			a.markStable(conn)
 		case <-ticker.C:
 			a.mu.RLock()
 			seq := a.seq
 			a.mu.RUnlock()
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if err := conn.WriteJSON(gatewayFrame{Op: heartbeatOp, D: mustJSON(seq)}); err != nil {
-				a.closeConnIfCurrent(conn)
-				a.requestReconnect()
+				a.requestReconnect(conn)
 				return
 			}
-		}
-	}
-}
-
-func (a *Adapter) superviseGateway(ctx context.Context) {
-	for {
-		err := a.readLoop(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			a.logf("gateway connection closed: %v", err)
-		}
-		a.closeCurrentConn()
-		if !a.waitBeforeReconnect(ctx) {
-			return
-		}
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			if err := a.connectGateway(ctx); err != nil {
-				a.logf("reconnect failed: %v", err)
-				if !a.waitBeforeReconnect(ctx) {
-					return
-				}
-				continue
-			}
-			break
 		}
 	}
 }
@@ -631,11 +673,6 @@ func (a *Adapter) closeLogger() {
 	}
 }
 
-func (a *Adapter) startError(err error) error {
-	a.logf("start failed: %v (sandbox=%t gateway=%s proxy=%s)", err, a.cfg.Sandbox, a.cfg.normalizedGatewayURL(), a.proxyDescription())
-	return err
-}
-
 func (a *Adapter) logf(format string, args ...any) {
 	message := fmt.Sprintf(format, args...)
 	fmt.Fprintf(os.Stderr, "[qqofficial] %s\n", message)
@@ -645,18 +682,6 @@ func (a *Adapter) logf(format string, args ...any) {
 	if a.logFile != nil {
 		_, _ = fmt.Fprintf(a.logFile, "%s %s\n", time.Now().Format(time.RFC3339), message)
 	}
-}
-
-func (a *Adapter) proxyDescription() string {
-	proxyValue := strings.TrimSpace(a.cfg.Proxy)
-	if proxyValue == "" {
-		return "direct"
-	}
-	proxyURL, err := url.Parse(proxyValue)
-	if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
-		return "invalid"
-	}
-	return strings.ToLower(proxyURL.Scheme) + "://" + proxyURL.Host
 }
 
 func (a *Adapter) readLoop(ctx context.Context) error {
@@ -677,6 +702,9 @@ func (a *Adapter) readLoop(ctx context.Context) error {
 		if err := conn.ReadJSON(&frame); err != nil {
 			return fmt.Errorf("qqofficial: read gateway frame: %w", err)
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if frame.S != nil {
 			a.mu.Lock()
 			a.seq = *frame.S
@@ -688,55 +716,27 @@ func (a *Adapter) readLoop(ctx context.Context) error {
 			if msg != nil && handler != nil {
 				_ = handler(ctx, msg)
 			}
-		case reconnectOp, invalidSessOp:
-			return fmt.Errorf("qqofficial: gateway requested reconnect op=%d", frame.Op)
+		case reconnectOp:
+			return errGatewayReconnect
+		case invalidSessOp:
+			return errInvalidSession
 		case heartbeatAckOp:
 		}
-	}
-}
-
-func (a *Adapter) requestReconnect() {
-	select {
-	case a.reconnectSignal <- struct{}{}:
-	default:
-	}
-}
-
-func (a *Adapter) waitBeforeReconnect(ctx context.Context) bool {
-	wait := time.Duration(a.cfg.ReconnectWait) * time.Second
-	if wait <= 0 {
-		wait = time.Duration(DefaultConfig().ReconnectWait) * time.Second
-	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-a.reconnectSignal:
-		return true
-	case <-time.After(wait):
-		return true
 	}
 }
 
 func (a *Adapter) closeCurrentConn() {
 	a.mu.Lock()
 	conn := a.conn
+	if a.heartbeatCancel != nil {
+		a.heartbeatCancel()
+		a.heartbeatCancel = nil
+	}
 	a.conn = nil
 	a.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
 	}
-}
-
-func (a *Adapter) closeConnIfCurrent(conn *websocket.Conn) {
-	if conn == nil {
-		return
-	}
-	a.mu.Lock()
-	if a.conn == conn {
-		a.conn = nil
-	}
-	a.mu.Unlock()
-	_ = conn.Close()
 }
 
 func (a *Adapter) convertDispatch(eventType string, raw json.RawMessage) *gateway.Message {

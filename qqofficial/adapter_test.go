@@ -204,7 +204,10 @@ func TestStartLogsInvalidProxyConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read gateway log: %v", err)
 	}
-	for _, want := range []string{"start failed", "unsupported proxy scheme", "sandbox=false", "proxy=ftp://127.0.0.1:21"} {
+	if strings.Contains(string(content), "127.0.0.1") || strings.Contains(string(content), "sgroup.qq.com") {
+		t.Fatal("startup failure log contains an endpoint")
+	}
+	for _, want := range []string{"start failed", "stage=config", "sandbox=false"} {
 		if !strings.Contains(string(content), want) {
 			t.Fatalf("gateway log missing %q:\n%s", want, content)
 		}
@@ -260,7 +263,7 @@ func TestAdapterReconnectsAfterGatewayReconnectOp(t *testing.T) {
 			T:  "C2C_MESSAGE_CREATE",
 			D:  raw,
 		})
-		<-r.Context().Done()
+		_, _, _ = conn.ReadMessage()
 	}))
 	defer wsServer.Close()
 
